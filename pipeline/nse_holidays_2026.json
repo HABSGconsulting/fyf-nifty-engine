@@ -1,0 +1,131 @@
+{
+  "_meta": {
+    "year": 2026,
+    "source": "NSE India Official Circular CMTR71775",
+    "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+    "verified_against": ["nseindia.com", "zerodha.com", "anandrathi.com", "profitmart.in"],
+    "last_reviewed": "2026-06-30",
+    "note": "Only weekday holidays are trading_holiday = true. Weekend-falling holidays are listed for reference only (market already closed). Update annually in January using the new NSE circular.",
+    "muharram_note": "Muharram date (Jun 26) is moon-sighting dependent. NSE officially confirmed Jun 26, 2026. Monitor NSE circulars for any revision in future years."
+  },
+
+  "trading_holidays": [
+    {
+      "date": "2026-01-26",
+      "weekday": "Monday",
+      "name": "Republic Day",
+      "name_short": "Republic Day"
+    },
+    {
+      "date": "2026-03-03",
+      "weekday": "Tuesday",
+      "name": "Holi",
+      "name_short": "Holi"
+    },
+    {
+      "date": "2026-03-26",
+      "weekday": "Thursday",
+      "name": "Shri Ram Navami",
+      "name_short": "Ram Navami"
+    },
+    {
+      "date": "2026-03-31",
+      "weekday": "Tuesday",
+      "name": "Shri Mahavir Jayanti",
+      "name_short": "Mahavir Jayanti"
+    },
+    {
+      "date": "2026-04-03",
+      "weekday": "Friday",
+      "name": "Good Friday",
+      "name_short": "Good Friday"
+    },
+    {
+      "date": "2026-04-14",
+      "weekday": "Tuesday",
+      "name": "Dr. Baba Saheb Ambedkar Jayanti",
+      "name_short": "Ambedkar Jayanti"
+    },
+    {
+      "date": "2026-05-01",
+      "weekday": "Friday",
+      "name": "Maharashtra Day",
+      "name_short": "Maharashtra Day"
+    },
+    {
+      "date": "2026-05-28",
+      "weekday": "Thursday",
+      "name": "Bakri Id",
+      "name_short": "Bakri Id"
+    },
+    {
+      "date": "2026-06-26",
+      "weekday": "Friday",
+      "name": "Muharram",
+      "name_short": "Muharram"
+    },
+    {
+      "date": "2026-09-14",
+      "weekday": "Monday",
+      "name": "Ganesh Chaturthi",
+      "name_short": "Ganesh Chaturthi"
+    },
+    {
+      "date": "2026-10-02",
+      "weekday": "Friday",
+      "name": "Mahatma Gandhi Jayanti",
+      "name_short": "Gandhi Jayanti"
+    },
+    {
+      "date": "2026-10-20",
+      "weekday": "Tuesday",
+      "name": "Dussehra",
+      "name_short": "Dussehra"
+    },
+    {
+      "date": "2026-11-10",
+      "weekday": "Tuesday",
+      "name": "Diwali - Balipratipada",
+      "name_short": "Diwali"
+    },
+    {
+      "date": "2026-11-24",
+      "weekday": "Tuesday",
+      "name": "Prakash Gurpurb Sri Guru Nanak Dev",
+      "name_short": "Guru Nanak Jayanti"
+    },
+    {
+      "date": "2026-12-25",
+      "weekday": "Friday",
+      "name": "Christmas",
+      "name_short": "Christmas"
+    }
+  ],
+
+  "weekend_holidays_reference": [
+    {
+      "date": "2026-02-15",
+      "weekday": "Sunday",
+      "name": "Mahashivratri",
+      "note": "Falls on Sunday — market already closed, no trading impact"
+    },
+    {
+      "date": "2026-03-21",
+      "weekday": "Saturday",
+      "name": "Id-Ul-Fitr (Ramadan Eid)",
+      "note": "Falls on Saturday — market already closed, no trading impact"
+    },
+    {
+      "date": "2026-08-15",
+      "weekday": "Saturday",
+      "name": "Independence Day",
+      "note": "Falls on Saturday — market already closed, no trading impact"
+    },
+    {
+      "date": "2026-11-08",
+      "weekday": "Sunday",
+      "name": "Diwali Laxmi Pujan",
+      "note": "Falls on Sunday — market already closed, no trading impact. Special Muhurat trading session may be announced separately by NSE."
+    }
+  ]
+}
