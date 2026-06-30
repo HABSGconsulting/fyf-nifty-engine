@@ -1,0 +1,18 @@
+# fyf-nifty-engine — Python dependencies
+# Pin major versions; minor updates are acceptable in CI
+
+# HTTP + HTML parsing
+requests==2.32.3
+beautifulsoup4==4.12.3
+lxml==5.2.2
+
+# Market data fallback
+yfinance==0.2.54
+pandas==2.2.2
+numpy==1.26.4
+
+# Timezone handling
+pytz==2024.1
+
+# Type hints (stdlib backport for Python < 3.11)
+# No extra install needed for Python 3.12+
