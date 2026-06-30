@@ -1,31 +1,49 @@
 # 04 — GitHub Actions Workflows
 
-> **What this doc is:** Authoritative reference for all GitHub Actions workflows in this repo. Covers triggers, job structure, secrets, failure handling, and the cron schedule.
+> **What this doc is:** Authoritative reference for all GitHub Actions workflows. Covers where they live, triggers, job structure, cross-repo checkout, secrets, failure handling, and the cron schedule.
 
 ---
 
-## Overview
+## Critical: Workflows Live in `fyf-nifty-ui` (Public Repo)
 
-All execution in `fyf-nifty-engine` happens on GitHub Actions ephemeral Ubuntu runners. There is no dedicated server. State is persisted via Cloudflare KV (live data) and Git commits (audit snapshots).
+All workflow YAML files are committed to **`fyf-nifty-ui`** (the public repo), not to `fyf-nifty-engine` (the private repo).
+
+**Why:** GitHub Actions minutes are unlimited for public repos and limited to 2,000/month for private repos. Storing workflows in the public repo means all pipeline runs are free. See `docs/02-repo-split-strategy.md` for the full rationale.
+
+The workflow checks out `fyf-nifty-engine` at runtime via a `GH_PAT` secret. The private code runs inside the Actions runner but is never exposed publicly.
+
+---
+
+## Workflow Files — Location
+
+```
+fyf-nifty-ui/
+  .github/
+    workflows/
+      daily-engine.yml    ← Main daily cron pipeline
+      manual-run.yml      ← Manual override + dry-run
+      backfill.yml        ← Historical snapshot population
+```
 
 | Workflow file | Name | Purpose |
 |:---|:---|:---|
-| `.github/workflows/daily-engine.yml` | Daily Engine | Fetch → Build → Write to KV (runs at 4:05 PM IST weekdays) |
-| `.github/workflows/backfill.yml` | Backfill | Manual: populate `data/snapshots/` for a date range |
-| `.github/workflows/manual-run.yml` | Manual Run | Force a single run outside schedule (for testing/recovery) |
+| `daily-engine.yml` | Daily Engine | Fetch → Build → Write to KV (4:05 PM IST, weekdays) |
+| `manual-run.yml` | Manual Run | Force a single run outside schedule |
+| `backfill.yml` | Backfill | Populate `data/snapshots/` for a date range |
 
 ---
 
 ## Secrets Required
 
-Set once in **Settings → Secrets and variables → Actions**:
+All secrets are stored in **`fyf-nifty-ui` → Settings → Secrets and variables → Actions**.
 
 | Secret name | What it is |
 |:---|:---|
+| `GH_PAT` | GitHub PAT with `repo` scope — checks out private engine repo + pushes commits back |
 | `CF_ACCOUNT_ID` | Cloudflare account ID |
-| `KV_NAMESPACE_ID` | KV namespace ID for `nifty-chart-data` |
-| `CF_API_TOKEN` | Cloudflare API token with KV write permission |
-| `GH_PAT` | GitHub PAT with `repo` scope — for committing snapshots |
+| `CF_KV_NAMESPACE_ID` | KV namespace ID for `nifty-chart-data` |
+| `CF_API_TOKEN` | Cloudflare API token with KV:Edit permission |
+| `ALERT_WEBHOOK_URL` | Optional Slack/Telegram webhook for failure alerts |
 
 ---
 
@@ -42,21 +60,22 @@ on:
 
 ### Job: `run-pipeline`
 
-Runs on: `ubuntu-latest`  
+Runs on: `ubuntu-latest`
+Repo: `fyf-nifty-ui` (public)
 Permissions: `contents: write`
 
 | Step | What it does |
 |:---|:---|
-| Checkout | Checks out `main` with `GH_PAT` |
-| Set up Python 3.12 | Installs Python with pip cache |
-| Install dependencies | `pip install -r requirements.txt` |
-| Configure Git | Bot identity: `fyf-nifty-bot / bot@fundyourfreedom.in` |
-| Check if trading day | Runs `pipeline/fetch_nifty.py --check-only` — exits 0 if holiday/weekend (rest of steps skipped) |
-| Fetch NIFTY data | `python pipeline/fetch_nifty.py` |
-| Build chart data | `python pipeline/build_chart_data.py` |
-| Write to KV | `python pipeline/kv_writer.py` |
-| Commit snapshot | `git add data/snapshots/` → commit → push with `[skip ci]` |
-| Alert on failure | Opens GitHub Issue: `[Engine] Pipeline failed — YYYY-MM-DD` with `bug` label and link to run logs |
+| Checkout UI repo | `actions/checkout@v4` — needed for the runner to access workflow context |
+| Checkout engine repo | `actions/checkout@v4` with `GH_PAT`, repo: `HABSGconsulting/fyf-nifty-engine`, path: `./engine` |
+| Set up Python 3.12 | Installs Python with pip cache enabled |
+| Install dependencies | `pip install -r ./engine/requirements.txt` |
+| Configure Git | Bot identity for engine repo commits |
+| Run fetch_nifty.py | `python ./engine/pipeline/fetch_nifty.py` — holiday check + OHLCV fetch + snapshot write |
+| Run build_chart_data.py | `python ./engine/pipeline/build_chart_data.py` — technicals + chart-data.json assembly |
+| Run kv_writer.py | `python ./engine/pipeline/kv_writer.py` — PUT to Cloudflare KV |
+| Commit to engine repo | `git add + commit + push` inside `./engine/` — commits snapshot + any acquired holiday files |
+| Alert on failure | Opens GitHub Issue in `fyf-nifty-engine` with run log link |
 
 ### Concurrency
 
@@ -68,7 +87,7 @@ concurrency:
 
 Only one pipeline run at a time. A manual trigger while the scheduled run is in progress will queue, not cancel.
 
-### Commit Message Convention
+### Commit Message Convention (to engine repo)
 
 ```
 nifty-bot: snapshot YYYY-MM-DD — close XXXXX.XX [skip ci]
@@ -76,7 +95,28 @@ nifty-bot: snapshot YYYY-MM-DD — close XXXXX.XX [skip ci]
 
 ---
 
-## 2. `backfill.yml` — Backfill
+## 2. `manual-run.yml` — Manual Run
+
+### Purpose
+Force a single full pipeline run for today or a specific date, outside the scheduled cron. Used for:
+- Testing after a script change
+- Recovery after a failed scheduled run
+- Running on a date when the cron was skipped but data is needed
+
+### Trigger
+`workflow_dispatch` only.
+
+### Inputs
+
+| Input | Required | Default | Description |
+|:---|:---|:---|:---|
+| `force_date` | No | today | Override date (`YYYY-MM-DD`) |
+| `dry_run` | No | `false` | Build JSON but skip KV write and Git commit |
+| `skip_holiday_check` | No | `false` | Force run even if date is a weekend/holiday |
+
+---
+
+## 3. `backfill.yml` — Backfill
 
 ### Purpose
 Populate `data/snapshots/` for historical dates. Used once on initial setup and if a gap appears in the snapshot archive.
@@ -93,34 +133,13 @@ Populate `data/snapshots/` for historical dates. Used once on initial setup and 
 | `dry_run` | No | If `true`, builds JSONs but does not commit or write to KV |
 
 ### Behaviour
-Iterates over every trading day in the range, fetches historical closes from yfinance (primary source unavailable for historical dates), builds the JSON for each day, commits snapshots in batches of 10 to avoid large single commits.
-
----
-
-## 3. `manual-run.yml` — Manual Run
-
-### Purpose
-Force a single full pipeline run for today's date, outside the scheduled cron. Used for:
-- Testing after a script change
-- Recovery after a failed scheduled run
-- Running on a public holiday when the cron was skipped but data is needed
-
-### Trigger
-`workflow_dispatch` only.
-
-### Inputs
-
-| Input | Required | Default | Description |
-|:---|:---|:---|:---|
-| `force_date` | No | today | Override date for the run (`YYYY-MM-DD`) |
-| `dry_run` | No | `false` | Build JSON but skip KV write and Git commit |
-| `skip_holiday_check` | No | `false` | Force run even if date is a weekend/holiday |
+Iterates every trading day in the range, fetches historical closes from yfinance (NSE primary unavailable for historical dates), builds JSON for each day, commits snapshots in batches of 10.
 
 ---
 
 ## Failure Handling
 
-All three workflows open a GitHub Issue on failure:
+All three workflows open a GitHub Issue in `fyf-nifty-engine` on failure:
 
 | Workflow | Issue title format | Labels |
 |:---|:---|:---|
@@ -128,15 +147,16 @@ All three workflows open a GitHub Issue on failure:
 | `backfill.yml` | `[Backfill] Failed — YYYY-MM-DD range` | `bug` |
 | `manual-run.yml` | `[Manual] Run failed — YYYY-MM-DD` | `bug` |
 
-Every issue includes a direct link to the failed run logs and the last successful `last_updated` timestamp from KV.
+Every issue includes a direct link to the failed run logs.
 
 ---
 
 ## Bot Identity
 
-| Workflow | Git user.name | Git user.email |
-|:---|:---|:---|
-| All workflows | `fyf-nifty-bot` | `bot@fundyourfreedom.in` |
+| Field | Value |
+|:---|:---|
+| `git user.name` | `fyf-nifty-bot` |
+| `git user.email` | `bot@fundyourfreedom.in` |
 
 ---
 
@@ -144,7 +164,7 @@ Every issue includes a direct link to the failed run logs and the last successfu
 
 ### Force a run today (recovery)
 ```
-Actions → Manual Run → Run workflow
+fyf-nifty-ui → Actions → Manual Run → Run workflow
   force_date:          (leave blank for today)
   dry_run:             false
   skip_holiday_check:  false
@@ -152,13 +172,13 @@ Actions → Manual Run → Run workflow
 
 ### Test a script change without writing to KV
 ```
-Actions → Manual Run → Run workflow
+fyf-nifty-ui → Actions → Manual Run → Run workflow
   dry_run: true
 ```
 
 ### Backfill missing snapshots
 ```
-Actions → Backfill → Run workflow
+fyf-nifty-ui → Actions → Backfill → Run workflow
   start_date: 2026-01-01
   end_date:   2026-06-28
   dry_run:    false
