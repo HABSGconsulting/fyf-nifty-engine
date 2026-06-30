@@ -1,0 +1,113 @@
+name: NIFTY 50 Daily Pipeline
+
+# ─────────────────────────────────────────────────────────────
+# TRIGGERS
+# ─────────────────────────────────────────────────────────────
+on:
+  schedule:
+    # 4:05 PM IST = 10:35 UTC (IST is UTC+5:30)
+    # Runs Mon–Fri only. Holiday guard is inside fetch_nifty.py.
+    - cron: '35 10 * * 1-5'
+
+  # Manual trigger: Actions tab → "Run workflow"
+  workflow_dispatch:
+    inputs:
+      force_date:
+        description: 'Override date (YYYY-MM-DD). Leave blank for today.'
+        required: false
+        default: ''
+      skip_kv_write:
+        description: 'Set to "true" to run pipeline but skip KV write (dry run).'
+        required: false
+        default: 'false'
+
+# ─────────────────────────────────────────────────────────────
+# PERMISSIONS
+# ─────────────────────────────────────────────────────────────
+permissions:
+  contents: write   # needed to commit snapshots back to repo
+  issues: write     # needed for holiday_manager.py to open GitHub Issues on Tier 3 fallback
+
+# ─────────────────────────────────────────────────────────────
+# JOB
+# ─────────────────────────────────────────────────────────────
+jobs:
+  run_pipeline:
+    name: Fetch → Build → Publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      # Cloudflare credentials — set these in:
+      # GitHub repo → Settings → Secrets and variables → Actions → New repository secret
+      CF_API_TOKEN:      ${{ secrets.CF_API_TOKEN }}
+      CF_ACCOUNT_ID:     ${{ secrets.CF_ACCOUNT_ID }}
+      CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+
+      # Optional manual overrides passed from workflow_dispatch
+      FORCE_DATE:        ${{ github.event.inputs.force_date }}
+      SKIP_KV_WRITE:     ${{ github.event.inputs.skip_kv_write }}
+
+    steps:
+
+      # ── 1. Checkout ─────────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history so git log works in scripts
+
+      # ── 2. Python ─────────────────────────────────────────────────
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      # ── 3. Dependencies ────────────────────────────────────────────
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # ── 4. Fetch NIFTY snapshot ─────────────────────────────────────
+      - name: Fetch NIFTY 50 snapshot
+        run: python pipeline/fetch_nifty.py
+        # Exit codes:
+        #   0  — snapshot written (or already exists — idempotent)
+        #   2  — NSE holiday / weekend — workflow exits cleanly here
+        # fetch_nifty.py calls sys.exit(0) on holiday so subsequent
+        # steps are skipped gracefully via the continue-on-error logic below.
+
+      # ── 5. Build chart-data.json ────────────────────────────────
+      - name: Build chart-data.json
+        run: python pipeline/build_chart_data.py
+
+      # ── 6. Commit snapshot to repo ──────────────────────────────
+      # Commits the daily snapshot JSON so we have a git history of
+      # every trading day's data. Skipped if nothing changed.
+      - name: Commit snapshot
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/snapshots/
+          # Only commit if there are staged changes
+          git diff --cached --quiet || git commit -m "data: snapshot $(date -u +%Y-%m-%d)"
+          git push
+
+      # ── 7. Write to Cloudflare KV ────────────────────────────────
+      - name: Write chart-data to Cloudflare KV
+        if: env.SKIP_KV_WRITE != 'true'
+        run: python pipeline/kv_writer.py
+
+      # ── 8. Summary ────────────────────────────────────────────────
+      - name: Pipeline summary
+        if: always()
+        run: |
+          echo "## NIFTY Pipeline Run" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Step | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Triggered at | $(date -u '+%Y-%m-%d %H:%M UTC') |" >> $GITHUB_STEP_SUMMARY
+          echo "| Force date | ${FORCE_DATE:-today} |" >> $GITHUB_STEP_SUMMARY
+          echo "| KV write skipped | ${SKIP_KV_WRITE:-false} |" >> $GITHUB_STEP_SUMMARY
+          # Print latest snapshot filename if it exists
+          LATEST=$(ls data/snapshots/*.json 2>/dev/null | sort | tail -1 || echo 'none')
+          echo "| Latest snapshot | $LATEST |" >> $GITHUB_STEP_SUMMARY
