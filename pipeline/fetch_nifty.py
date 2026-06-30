@@ -1,0 +1,386 @@
+"""
+fetch_nifty.py
+
+Fetches NIFTY 50 OHLCV closing data for today (or a given date).
+Writes a daily snapshot JSON to data/snapshots/YYYY-MM-DD.json.
+
+Data source chain:
+  Primary:    NSE India public endpoint (requires session cookie)
+  Fallback 1: yfinance ^NSEI (Yahoo Finance, 15-min delay — irrelevant post-close)
+  Fallback 2: Stooq (backup if Yahoo is down)
+
+Called by:
+  .github/workflows/daily-engine.yml (scheduled 4:05 PM IST / 10:35 UTC)
+  .github/workflows/manual-run.yml
+  build_chart_data.py (reads from snapshots, does not call this directly)
+
+See: docs/03-data-pipeline-spec.md
+     docs/05-json-schema.md (schema v1.1)
+     docs/13-holiday-manager.md
+"""
+
+import os
+import json
+import sys
+import logging
+import argparse
+from datetime import datetime, date, timedelta
+from typing import Optional
+
+import requests
+import yfinance as yf
+import pandas as pd
+
+from holiday_manager import run_daily_check, load_trading_holidays, load_holiday_names
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+SNAPSHOT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "snapshots")
+os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+
+NSE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/125.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.nseindia.com/market-data/live-equity-market",
+}
+
+DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+DAY_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%dT%H:%M:%S",
+)
+log = logging.getLogger("fetch_nifty")
+
+# ---------------------------------------------------------------------------
+# Source 1: NSE India
+# ---------------------------------------------------------------------------
+
+def _fetch_nse(target_date: date) -> dict:
+    """
+    Fetches NIFTY 50 OHLCV from NSE's public charting endpoint.
+    Requires session cookie pre-flight.
+    Returns {'open', 'high', 'low', 'close', 'volume', 'source'}
+    """
+    session = requests.Session()
+    session.headers.update(NSE_HEADERS)
+
+    log.info("[NSE] Pre-flight to acquire session cookies...")
+    session.get("https://www.nseindia.com", timeout=10)
+
+    # NSE historical index data endpoint
+    date_str = target_date.strftime("%d-%m-%Y")
+    url = (
+        f"https://www.nseindia.com/api/historical/indicesHistory"
+        f"?indexType=NIFTY%2050&from={date_str}&to={date_str}"
+    )
+    log.info("[NSE] Fetching: %s", url)
+    resp = session.get(url, timeout=12)
+    resp.raise_for_status()
+
+    data = resp.json()
+    rows = data.get("data", {}).get("indexCloseOnlineRecords", [])
+
+    if not rows:
+        raise ValueError(f"NSE returned no data for {target_date}")
+
+    row = rows[-1]  # Last entry = target date
+    return {
+        "open":   round(float(row.get("EOD_OPEN_INDEX_VAL",  row.get("EOD_CLOSE_INDEX_VAL", 0))), 2),
+        "high":   round(float(row.get("EOD_HIGH_INDEX_VAL",  row.get("EOD_CLOSE_INDEX_VAL", 0))), 2),
+        "low":    round(float(row.get("EOD_LOW_INDEX_VAL",   row.get("EOD_CLOSE_INDEX_VAL", 0))), 2),
+        "close":  round(float(row.get("EOD_CLOSE_INDEX_VAL", 0)), 2),
+        "volume": int(float(row.get("EOD_TRADED_QTY", 0))),
+        "source": "nse_primary",
+    }
+
+# ---------------------------------------------------------------------------
+# Source 2: yfinance (Yahoo Finance)
+# ---------------------------------------------------------------------------
+
+def _fetch_yfinance(target_date: date) -> dict:
+    """
+    Fetches NIFTY 50 OHLCV from Yahoo Finance via yfinance.
+    Symbol: ^NSEI
+    15-minute delay — irrelevant at 4:05 PM IST post-close.
+    """
+    log.info("[yfinance] Fetching ^NSEI for %s", target_date)
+    # Fetch a 5-day window to handle timezone edge cases
+    end = target_date + timedelta(days=1)
+    start = target_date - timedelta(days=4)
+
+    ticker = yf.Ticker("^NSEI")
+    df = ticker.history(start=start.strftime("%Y-%m-%d"), end=end.strftime("%Y-%m-%d"), interval="1d")
+
+    if df.empty:
+        raise ValueError(f"yfinance returned empty dataframe for ^NSEI on {target_date}")
+
+    # Normalise index to date only (yfinance returns timezone-aware timestamps)
+    df.index = pd.to_datetime(df.index).normalize().date
+
+    if target_date not in df.index:
+        raise ValueError(f"yfinance has no row for {target_date} in returned data")
+
+    row = df.loc[target_date]
+    return {
+        "open":   round(float(row["Open"]),   2),
+        "high":   round(float(row["High"]),   2),
+        "low":    round(float(row["Low"]),    2),
+        "close":  round(float(row["Close"]),  2),
+        "volume": int(row["Volume"]),
+        "source": "yfinance_fallback",
+    }
+
+# ---------------------------------------------------------------------------
+# Source 3: Stooq
+# ---------------------------------------------------------------------------
+
+def _fetch_stooq(target_date: date) -> dict:
+    """
+    Fetches NIFTY 50 OHLCV from Stooq as last-resort fallback.
+    Symbol: ^NIF (Stooq's NIFTY 50 symbol)
+    No auth required.
+    """
+    log.info("[Stooq] Fetching ^NIF for %s", target_date)
+    date_str = target_date.strftime("%Y%m%d")
+    url = f"https://stooq.com/q/d/l/?s=%5Enif&d1={date_str}&d2={date_str}&i=d"
+
+    resp = requests.get(url, timeout=10, headers={"User-Agent": NSE_HEADERS["User-Agent"]})
+    resp.raise_for_status()
+
+    lines = resp.text.strip().splitlines()
+    if len(lines) < 2:
+        raise ValueError(f"Stooq returned no data for {target_date}")
+
+    # CSV: Date,Open,High,Low,Close,Volume
+    header = lines[0].split(",")
+    values = lines[-1].split(",")
+    row = dict(zip(header, values))
+
+    return {
+        "open":   round(float(row.get("Open",  row["Close"])), 2),
+        "high":   round(float(row.get("High",  row["Close"])), 2),
+        "low":    round(float(row.get("Low",   row["Close"])), 2),
+        "close":  round(float(row["Close"]), 2),
+        "volume": int(float(row.get("Volume", 0))),
+        "source": "stooq_fallback",
+    }
+
+# ---------------------------------------------------------------------------
+# Previous close resolver
+# ---------------------------------------------------------------------------
+
+def _get_prev_close(target_date: date) -> Optional[float]:
+    """
+    Finds the most recent snapshot before target_date and returns its close.
+    Looks back up to 10 calendar days.
+    """
+    for delta in range(1, 11):
+        candidate = target_date - timedelta(days=delta)
+        path = os.path.join(SNAPSHOT_DIR, f"{candidate.strftime('%Y-%m-%d')}.json")
+        if os.path.exists(path):
+            with open(path, "r") as f:
+                snap = json.load(f)
+            prev = snap.get("close")
+            if prev:
+                log.info("Found prev_close %.2f from %s", prev, candidate)
+                return round(float(prev), 2)
+    log.warning("No previous snapshot found within 10 days of %s", target_date)
+    return None
+
+# ---------------------------------------------------------------------------
+# Day classifier
+# ---------------------------------------------------------------------------
+
+def _is_trading_day(target_date: date, holidays: set) -> bool:
+    """Returns True if target_date is a weekday and not an NSE holiday."""
+    if target_date.weekday() > 4:  # Sat=5, Sun=6
+        return False
+    if target_date.strftime("%Y-%m-%d") in holidays:
+        return False
+    return True
+
+# ---------------------------------------------------------------------------
+# Snapshot writer
+# ---------------------------------------------------------------------------
+
+def _write_snapshot(target_date: date, ohlcv: dict, prev_close: Optional[float],
+                    holiday_names: dict) -> str:
+    """
+    Assembles and writes the full day snapshot to data/snapshots/YYYY-MM-DD.json.
+    This is the raw daily record — build_chart_data.py reads these to compose
+    the full chart-data.json payload.
+    """
+    date_str = target_date.strftime("%Y-%m-%d")
+    weekday_idx = target_date.weekday()
+    close = ohlcv["close"]
+
+    # Direction
+    if prev_close is None:
+        direction = "flat"
+        pct_change = 0.0
+    elif close > prev_close:
+        direction = "gain"
+        pct_change = round((close - prev_close) / prev_close * 100, 2)
+    elif close < prev_close:
+        direction = "loss"
+        pct_change = round((close - prev_close) / prev_close * 100, 2)
+    else:
+        direction = "flat"
+        pct_change = 0.0
+
+    # Intraday range
+    intraday_range_pts = round(ohlcv["high"] - ohlcv["low"], 2)
+    intraday_range_pct = round(
+        (intraday_range_pts / prev_close * 100) if prev_close else 0.0, 2
+    )
+
+    snapshot = {
+        # Identity
+        "date": date_str,
+        "type": "trading",
+        "weekday": DAY_NAMES[weekday_idx],
+        "weekday_short": DAY_SHORT[weekday_idx],
+        "weekday_index": weekday_idx,
+
+        # OHLCV (schema v1.1)
+        "open":   ohlcv["open"],
+        "high":   ohlcv["high"],
+        "low":    ohlcv["low"],
+        "close":  close,
+        "prev_close": prev_close,
+        "volume": ohlcv["volume"],
+
+        # Derived
+        "pct_change":          pct_change,
+        "direction":           direction,
+        "intraday_range_pts": intraday_range_pts,
+        "intraday_range_pct": intraday_range_pct,
+        "bar_base": round(min(close, prev_close), 2) if prev_close else close,
+        "bar_top":  round(max(close, prev_close), 2) if prev_close else close,
+
+        # Technicals — populated by build_chart_data.py (needs history)
+        # Stored as null here; build_chart_data.py fills these from full snapshot history
+        "sma_20":        None,
+        "sma_50":        None,
+        "sma_200":       None,
+        "above_sma_200": None,
+        "rsi_14":        None,
+
+        # Flags
+        "significant_move": abs(pct_change) > 1.0,
+
+        # Source metadata
+        "_source": ohlcv["source"],
+        "_fetched_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S+05:30"),
+    }
+
+    path = os.path.join(SNAPSHOT_DIR, f"{date_str}.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(snapshot, f, indent=2, ensure_ascii=False)
+
+    log.info("Snapshot written: %s (close=%.2f, %s, source=%s)",
+             path, close, direction, ohlcv["source"])
+    return path
+
+# ---------------------------------------------------------------------------
+# Main fetch orchestrator
+# ---------------------------------------------------------------------------
+
+def fetch_day(target_date: date) -> Optional[str]:
+    """
+    Main entry point. Fetches OHLCV for target_date using three-source chain.
+    Returns path to written snapshot, or None if target_date is non-trading.
+    """
+    # Step 1: Ensure holiday calendars are current
+    run_daily_check()
+
+    year = target_date.year
+    holidays = load_trading_holidays(year)
+    # Also load next year if December (prev_close lookup might cross year boundary)
+    if target_date.month == 12:
+        try:
+            holidays |= load_trading_holidays(year + 1)
+        except SystemExit:
+            pass
+
+    holiday_names = load_holiday_names(year)
+
+    # Step 2: Check if today is a trading day
+    if not _is_trading_day(target_date, holidays):
+        day_type = "weekend" if target_date.weekday() > 4 else "nse_holiday"
+        log.info("%s is %s — no fetch needed", target_date, day_type)
+        return None
+
+    # Step 3: Check if snapshot already exists (idempotency)
+    snap_path = os.path.join(SNAPSHOT_DIR, f"{target_date.strftime('%Y-%m-%d')}.json")
+    if os.path.exists(snap_path):
+        log.info("Snapshot already exists for %s, skipping fetch", target_date)
+        return snap_path
+
+    # Step 4: Get previous close
+    prev_close = _get_prev_close(target_date)
+
+    # Step 5: Fetch OHLCV — three-source chain
+    ohlcv = None
+    errors = []
+
+    for source_fn, source_name in [
+        (_fetch_nse,      "NSE primary"),
+        (_fetch_yfinance, "yfinance fallback"),
+        (_fetch_stooq,    "Stooq fallback"),
+    ]:
+        try:
+            ohlcv = source_fn(target_date)
+            break
+        except Exception as e:
+            log.warning("%s FAILED: %s", source_name, e)
+            errors.append(f"{source_name}: {e}")
+
+    if ohlcv is None:
+        log.critical("All data sources failed for %s: %s", target_date, " | ".join(errors))
+        sys.exit(1)
+
+    # Step 6: Write snapshot
+    return _write_snapshot(target_date, ohlcv, prev_close, holiday_names)
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Fetch NIFTY 50 OHLCV for a given date")
+    parser.add_argument(
+        "--date",
+        type=str,
+        default=None,
+        help="Target date in YYYY-MM-DD format. Defaults to today.",
+    )
+    args = parser.parse_args()
+
+    if args.date:
+        target = datetime.strptime(args.date, "%Y-%m-%d").date()
+    else:
+        target = date.today()
+
+    log.info("=" * 60)
+    log.info("fetch_nifty.py starting for date: %s", target)
+    log.info("=" * 60)
+
+    result = fetch_day(target)
+
+    if result:
+        log.info("SUCCESS: %s", result)
+    else:
+        log.info("Non-trading day — nothing to fetch.")
+        sys.exit(0)
