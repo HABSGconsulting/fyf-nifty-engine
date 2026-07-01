@@ -261,6 +261,14 @@ def _write_snapshot(target_date: date, ohlcv: dict, prev_close: Optional[float],
     Assembles and writes the full day snapshot to data/snapshots/YYYY-MM-DD.json.
     This is the raw daily record — build_chart_data.py reads these to compose
     the full chart-data.json payload.
+
+    Note on intraday_range_pct:
+      = (high − low) / prev_close × 100
+      This expresses the intraday range as a % of the prior session's close,
+      not the current open. This is intentional (Decision D-13): it makes the
+      metric comparable across days regardless of gap-open size.
+      When prev_close is None (first-ever snapshot), this field is set to 0.0
+      and a WARNING is logged. (B-06 fix)
     """
     date_str = target_date.strftime("%Y-%m-%d")
     weekday_idx = target_date.weekday()
@@ -282,9 +290,19 @@ def _write_snapshot(target_date: date, ohlcv: dict, prev_close: Optional[float],
 
     # Intraday range
     intraday_range_pts = round(ohlcv["high"] - ohlcv["low"], 2)
-    intraday_range_pct = round(
-        (intraday_range_pts / prev_close * 100) if prev_close else 0.0, 2
-    )
+    if prev_close:
+        intraday_range_pct = round(intraday_range_pts / prev_close * 100, 2)
+    else:
+        # B-06 FIX: explicit warning when prev_close is missing.
+        # This only occurs for the very first snapshot ever written
+        # (no prior trading day in the archive). intraday_range_pct
+        # defaults to 0.0 and must be back-filled manually if needed.
+        log.warning(
+            "[B-06] prev_close is None for %s — intraday_range_pct set to 0.0. "
+            "This snapshot should be back-filled once a prior trading day exists.",
+            date_str,
+        )
+        intraday_range_pct = 0.0
 
     snapshot = {
         # Identity
