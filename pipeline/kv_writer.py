@@ -183,7 +183,15 @@ def put_to_kv(data: bytes) -> None:
 def verify_write(expected_checksum: str) -> None:
     """
     Reads the key back from KV and compares SHA-256 checksums.
-    A mismatch indicates a silent corruption — rare but worth catching.
+
+    A mismatch means users may be served stale or corrupt data.
+    This is treated as a FATAL condition — _send_alert() is called and
+    the pipeline exits with a non-zero status so GitHub Actions marks the
+    run as failed and the operator is notified.
+
+    Fix for B-02 (2026-07-01 audit): previously this was non-fatal (logged
+    a WARNING and continued). A checksum mismatch is not a recoverable
+    edge-cache race — it means the write was not acknowledged correctly.
     """
     url = f"{KV_BASE_URL}/values/{KV_KEY}"
     log.info("[VERIFY] Reading back key: %s", KV_KEY)
@@ -196,15 +204,22 @@ def verify_write(expected_checksum: str) -> None:
         if actual_checksum == expected_checksum:
             log.info("[VERIFY] Checksum match ✔  (%s)", actual_checksum[:16])
         else:
-            log.warning(
-                "[VERIFY] Checksum MISMATCH — written: %s | read-back: %s",
-                expected_checksum[:16], actual_checksum[:16],
+            msg = (
+                f"KV checksum MISMATCH after write — "
+                f"written: {expected_checksum[:16]}... | "
+                f"read-back: {actual_checksum[:16]}... | "
+                f"key: {KV_KEY}. "
+                f"Users may be seeing stale data. Manual KV inspection required."
             )
-            # Non-fatal: log the warning but don't abort. The Worker will
-            # serve whatever is in KV; a mismatch here is likely a CF edge
-            # cache difference and will resolve on the next write.
+            _send_alert(msg)
+            raise RuntimeError(msg)
+
+    except RuntimeError:
+        raise  # re-raise so write() catches it and exits non-zero
     except Exception as e:
-        log.warning("[VERIFY] Read-back failed (non-fatal): %s", e)
+        # Network failure on the read-back — treat as non-fatal since
+        # the PUT itself succeeded. Log a warning but do not alert.
+        log.warning("[VERIFY] Read-back network error (non-fatal): %s", e)
 
 # ---------------------------------------------------------------------------
 # Preflight: validate environment
