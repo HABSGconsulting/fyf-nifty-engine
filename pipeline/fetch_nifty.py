@@ -24,7 +24,7 @@ import json
 import sys
 import logging
 import argparse
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone, time as dtime
 from typing import Optional
 
 import requests
@@ -54,12 +54,54 @@ NSE_HEADERS = {
 DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 DAY_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
+# NSE closes at 15:30 IST. We require at least 15 min post-close before fetching.
+# Override by setting SKIP_HOLIDAY_CHECK=true or FORCE_DATE env var.
+MARKET_CLOSE_IST  = dtime(15, 30)
+MIN_FETCH_IST     = dtime(15, 45)   # earliest acceptable fetch time
+IST               = timezone(timedelta(hours=5, minutes=30))
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%Y-%m-%dT%H:%M:%S",
 )
 log = logging.getLogger("fetch_nifty")
+
+# ---------------------------------------------------------------------------
+# Market-hours guard
+# ---------------------------------------------------------------------------
+
+def _check_market_hours(force_date: Optional[str], skip_check: bool) -> None:
+    """
+    Exits cleanly (code 0) if the current IST time is before 15:45
+    and no override flag is set.
+
+    Rationale:
+      - NSE API returns empty HTML (not JSON) during live trading hours.
+      - yfinance is frequently rate-limited during market hours.
+      - Stooq publishes EOD data after market close.
+    Running before 15:45 IST will always fail all three sources.
+
+    Overrides (either disables this guard):
+      - FORCE_DATE env var set    → assume caller knows what they're doing
+      - SKIP_HOLIDAY_CHECK=true   → manual override, skip guard too
+    """
+    if force_date or skip_check:
+        log.info("Market-hours guard skipped (override active).")
+        return
+
+    now_ist = datetime.now(IST).time()
+    if now_ist < MIN_FETCH_IST:
+        log.info(
+            "Market-hours guard: current IST time is %s, before %s. "
+            "NSE closes at 15:30 — data not yet available. Exiting cleanly.",
+            now_ist.strftime("%H:%M"),
+            MIN_FETCH_IST.strftime("%H:%M"),
+        )
+        log.info(
+            "To override, set FORCE_DATE=YYYY-MM-DD or SKIP_HOLIDAY_CHECK=true."
+        )
+        sys.exit(0)   # clean exit — workflow treats this as success
 
 # ---------------------------------------------------------------------------
 # Source 1: NSE India
@@ -296,11 +338,15 @@ def _write_snapshot(target_date: date, ohlcv: dict, prev_close: Optional[float],
 # Main fetch orchestrator
 # ---------------------------------------------------------------------------
 
-def fetch_day(target_date: date) -> Optional[str]:
+def fetch_day(target_date: date, force_date: Optional[str] = None,
+              skip_check: bool = False) -> Optional[str]:
     """
     Main entry point. Fetches OHLCV for target_date using three-source chain.
     Returns path to written snapshot, or None if target_date is non-trading.
     """
+    # Step 0: Market-hours guard — abort cleanly if market hasn't closed yet
+    _check_market_hours(force_date, skip_check)
+
     # Step 1: Ensure holiday calendars are current
     run_daily_check()
 
@@ -368,8 +414,12 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
+    force_date  = os.environ.get("FORCE_DATE", "").strip() or None
+    skip_check  = os.environ.get("SKIP_HOLIDAY_CHECK", "false").lower() == "true"
+
     if args.date:
         target = datetime.strptime(args.date, "%Y-%m-%d").date()
+        force_date = args.date   # explicit --date always overrides guard
     else:
         target = date.today()
 
@@ -377,7 +427,7 @@ if __name__ == "__main__":
     log.info("fetch_nifty.py starting for date: %s", target)
     log.info("=" * 60)
 
-    result = fetch_day(target)
+    result = fetch_day(target, force_date=force_date, skip_check=skip_check)
 
     if result:
         log.info("SUCCESS: %s", result)
