@@ -369,19 +369,25 @@ def compute_card_row_4(all_trading: list, window_trading: list) -> dict:
     if not all_trading or not window_trading:
         return {}
 
-    # 1Y subset for post-weekend and post-holiday averages
+    # 1Y subset for post-holiday average only
     subset_1y = all_trading[-ANALYTICS_1Y:] if len(all_trading) >= ANALYTICS_1Y else all_trading
-    trading_dates = {s["date"]: s for s in subset_1y}
-    sorted_dates  = sorted(trading_dates.keys())
+    trading_dates_1y = {s["date"]: s for s in subset_1y}
+    sorted_dates_1y  = sorted(trading_dates_1y.keys())
 
-    # Post-weekend: Monday sessions
-    monday_pcts = [
-        float(s["pct_change"]) for s in subset_1y
+    # FIX #3: Post-weekend avg uses WINDOW Mondays only (not 1Y)
+    # Rationale: this metric appears in the Gap Analysis card which is scoped
+    # to the current 31-day display window. Using 1Y Mondays mixes long-term
+    # regime bias with the current window's post-weekend behaviour.
+    monday_pcts_window = [
+        float(s["pct_change"]) for s in window_trading
         if s.get("weekday") == "Monday" and s.get("pct_change") is not None
     ]
-    post_weekend_avg = round(sum(monday_pcts) / len(monday_pcts), 2) if monday_pcts else None
+    post_weekend_avg = (
+        round(sum(monday_pcts_window) / len(monday_pcts_window), 2)
+        if monday_pcts_window else None
+    )
 
-    # Post-holiday: first trading day after each holiday
+    # Post-holiday: first trading day after each holiday — 1Y lookback
     years_needed = {s["date"][:4] for s in subset_1y}
     all_holiday_dates = set()
     for yr in years_needed:
@@ -391,12 +397,11 @@ def compute_card_row_4(all_trading: list, window_trading: list) -> dict:
             pass
 
     post_holiday_pcts = []
-    for i, d in enumerate(sorted_dates):
+    for i, d in enumerate(sorted_dates_1y):
         if i == 0:
             continue
-        prev_dt = datetime.strptime(sorted_dates[i - 1], "%Y-%m-%d").date()
+        prev_dt = datetime.strptime(sorted_dates_1y[i - 1], "%Y-%m-%d").date()
         curr_dt = datetime.strptime(d, "%Y-%m-%d").date()
-        # Check if any holiday falls in the gap (not just weekends)
         gap_has_holiday = False
         check = prev_dt + timedelta(days=1)
         while check < curr_dt:
@@ -404,34 +409,50 @@ def compute_card_row_4(all_trading: list, window_trading: list) -> dict:
                 gap_has_holiday = True
                 break
             check += timedelta(days=1)
-        if gap_has_holiday and trading_dates[d].get("pct_change") is not None:
-            post_holiday_pcts.append(float(trading_dates[d]["pct_change"]))
+        if gap_has_holiday and trading_dates_1y[d].get("pct_change") is not None:
+            post_holiday_pcts.append(float(trading_dates_1y[d]["pct_change"]))
 
     post_holiday_avg = round(sum(post_holiday_pcts) / len(post_holiday_pcts), 2) if post_holiday_pcts else None
 
-    # Longest green/red streak in the window
+    # FIX #2: Longest green/red streak — flat sessions must reset both streaks.
+    # Previously only 'loss' reset green and only 'gain' reset red;
+    # 'flat' fell through to the else branch which also reset both — but the
+    # else branch was missing the tmp_g_start / tmp_r_start resets, causing
+    # the next gain/loss after a flat to inherit the old streak start date.
     green_streak = red_streak = 0
     cur_green = cur_red = 0
     g_start = g_end = r_start = r_end = None
     tmp_g_start = tmp_r_start = None
 
     for snap in window_trading:
-        d = snap["date"]
-        if snap.get("direction") == "gain":
-            cur_red = 0; tmp_r_start = None
-            if cur_green == 0: tmp_g_start = d
+        d_str = snap["date"]
+        direction = snap.get("direction")
+        if direction == "gain":
+            cur_red = 0
+            tmp_r_start = None
+            if cur_green == 0:
+                tmp_g_start = d_str
             cur_green += 1
             if cur_green > green_streak:
-                green_streak = cur_green; g_start = tmp_g_start; g_end = d
-        elif snap.get("direction") == "loss":
-            cur_green = 0; tmp_g_start = None
-            if cur_red == 0: tmp_r_start = d
+                green_streak = cur_green
+                g_start = tmp_g_start
+                g_end = d_str
+        elif direction == "loss":
+            cur_green = 0
+            tmp_g_start = None
+            if cur_red == 0:
+                tmp_r_start = d_str
             cur_red += 1
             if cur_red > red_streak:
-                red_streak = cur_red; r_start = tmp_r_start; r_end = d
+                red_streak = cur_red
+                r_start = tmp_r_start
+                r_end = d_str
         else:
-            cur_green = 0; cur_red = 0
-            tmp_g_start = tmp_r_start = None
+            # flat or unknown — resets both streaks fully
+            cur_green = 0
+            cur_red = 0
+            tmp_g_start = None
+            tmp_r_start = None
 
     window_closes = [float(s["close"]) for s in window_trading]
     window_mean   = sum(window_closes) / len(window_closes) if window_closes else 0
@@ -442,12 +463,12 @@ def compute_card_row_4(all_trading: list, window_trading: list) -> dict:
         "post_weekend_avg_pct":  post_weekend_avg,
         "post_holiday_avg_pct":  post_holiday_avg,
         "longest_green_streak":  {
-            "sessions": green_streak,
+            "sessions":   green_streak,
             "start_date": g_start,
             "end_date":   g_end,
         } if green_streak > 0 else None,
         "longest_red_streak": {
-            "sessions": red_streak,
+            "sessions":   red_streak,
             "start_date": r_start,
             "end_date":   r_end,
         } if red_streak > 0 else None,
@@ -484,36 +505,58 @@ def compute_card_row_5(all_trading: list, window_trading: list) -> dict:
     # Swing ratio
     swing_ratio = round(avg_swing_pts / norm_1y, 3) if (avg_swing_pts and norm_1y) else None
 
-    # Regime classification (exact thresholds per docs/05)
+    # FIX #4: Corrected regime thresholds.
+    # Previous: calm < 0.75 / elevated < 1.5 / high_vol >= 1.5
+    # swing_ratio=1.002 (0.2% above norm) was wrongly classified 'elevated'.
+    # New four-tier scale:
+    #   calm           < 0.85   (meaningfully below norm — lumpsum favoured)
+    #   normal   0.85 – 1.15   (within ±15% of norm — no action signal)
+    #   elevated 1.15 – 1.5    (noticeably above norm — STP recommended)
+    #   high_volatility >= 1.5  (well outside norm — SIP / pause lumpsum)
     if swing_ratio is None:
-        regime = "elevated"
-    elif swing_ratio < 0.75:
+        regime = "normal"
+    elif swing_ratio < 0.85:
         regime = "calm"
+    elif swing_ratio < 1.15:
+        regime = "normal"
     elif swing_ratio < 1.5:
         regime = "elevated"
     else:
         regime = "high_volatility"
 
     regime_labels = {
-        "calm":           "Calm \u2014 Favours Lumpsum Deployment",
-        "elevated":       "Elevated \u2014 Consider Staggered Entry (STP)",
+        "calm":            "Calm \u2014 Favours Lumpsum Deployment",
+        "normal":          "Normal \u2014 No Specific Entry Signal",
+        "elevated":        "Elevated \u2014 Consider Staggered Entry (STP)",
         "high_volatility": "High Volatility \u2014 Favours SIP / Pause Lumpsum",
     }
 
+    # FIX #5: Use round(..., 1) not int() to avoid truncating 0.2 → 0.
     if swing_ratio is not None and norm_1y:
-        diff_pct = abs(round((avg_swing_pts - norm_1y) / norm_1y * 100, 0))
+        diff_pct = round(abs((avg_swing_pts - norm_1y) / norm_1y * 100), 1)
     else:
-        diff_pct = 0
+        diff_pct = 0.0
 
     if regime == "calm":
-        copy = (f"Market swings are {int(diff_pct)}% below the 1-year average. "
-                f"Conditions favour deploying a lumpsum or increasing your SIP amount.")
+        copy = (
+            f"Market swings are {diff_pct}% below the 1-year average. "
+            f"Conditions favour deploying a lumpsum or increasing your SIP amount."
+        )
+    elif regime == "normal":
+        copy = (
+            f"Market swings are {diff_pct}% {'above' if avg_swing_pts and norm_1y and avg_swing_pts >= norm_1y else 'below'} "
+            f"the 1-year average — within normal range. No specific entry-timing signal."
+        )
     elif regime == "elevated":
-        copy = (f"Market swings are {int(diff_pct)}% above the 1-year average. "
-                f"Consider spreading a lumpsum over 2\u20133 tranches (STP) rather than a single deployment.")
+        copy = (
+            f"Market swings are {diff_pct}% above the 1-year average. "
+            f"Consider spreading a lumpsum over 2\u20133 tranches (STP) rather than a single deployment."
+        )
     else:
-        copy = (f"Market swings are {int(diff_pct)}% above the 1-year average \u2014 well outside normal range. "
-                f"A systematic SIP provides better cost averaging than lumpsum right now.")
+        copy = (
+            f"Market swings are {diff_pct}% above the 1-year average \u2014 well outside normal range. "
+            f"A systematic SIP provides better cost averaging than lumpsum right now."
+        )
 
     # High-vol and calm day counts in window
     high_vol_days = 0

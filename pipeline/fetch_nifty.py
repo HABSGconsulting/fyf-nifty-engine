@@ -55,9 +55,8 @@ DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
 DAY_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 # NSE closes at 15:30 IST. We require at least 15 min post-close before fetching.
-# Override by setting SKIP_HOLIDAY_CHECK=true or FORCE_DATE env var.
 MARKET_CLOSE_IST  = dtime(15, 30)
-MIN_FETCH_IST     = dtime(15, 45)   # earliest acceptable fetch time
+MIN_FETCH_IST     = dtime(15, 45)
 IST               = timezone(timedelta(hours=5, minutes=30))
 
 logging.basicConfig(
@@ -72,20 +71,6 @@ log = logging.getLogger("fetch_nifty")
 # ---------------------------------------------------------------------------
 
 def _check_market_hours(force_date: Optional[str], skip_check: bool) -> None:
-    """
-    Exits cleanly (code 0) if the current IST time is before 15:45
-    and no override flag is set.
-
-    Rationale:
-      - NSE API returns empty HTML (not JSON) during live trading hours.
-      - yfinance is frequently rate-limited during market hours.
-      - Stooq publishes EOD data after market close.
-    Running before 15:45 IST will always fail all three sources.
-
-    Overrides (either disables this guard):
-      - FORCE_DATE env var set    → assume caller knows what they're doing
-      - SKIP_HOLIDAY_CHECK=true   → manual override, skip guard too
-    """
     if force_date or skip_check:
         log.info("Market-hours guard skipped (override active).")
         return
@@ -98,28 +83,20 @@ def _check_market_hours(force_date: Optional[str], skip_check: bool) -> None:
             now_ist.strftime("%H:%M"),
             MIN_FETCH_IST.strftime("%H:%M"),
         )
-        log.info(
-            "To override, set FORCE_DATE=YYYY-MM-DD or SKIP_HOLIDAY_CHECK=true."
-        )
-        sys.exit(0)   # clean exit — workflow treats this as success
+        log.info("To override, set FORCE_DATE=YYYY-MM-DD or SKIP_HOLIDAY_CHECK=true.")
+        sys.exit(0)
 
 # ---------------------------------------------------------------------------
 # Source 1: NSE India
 # ---------------------------------------------------------------------------
 
 def _fetch_nse(target_date: date) -> dict:
-    """
-    Fetches NIFTY 50 OHLCV from NSE's public charting endpoint.
-    Requires session cookie pre-flight.
-    Returns {'open', 'high', 'low', 'close', 'volume', 'source'}
-    """
     session = requests.Session()
     session.headers.update(NSE_HEADERS)
 
     log.info("[NSE] Pre-flight to acquire session cookies...")
     session.get("https://www.nseindia.com", timeout=10)
 
-    # NSE historical index data endpoint
     date_str = target_date.strftime("%d-%m-%Y")
     url = (
         f"https://www.nseindia.com/api/historical/indicesHistory"
@@ -135,7 +112,7 @@ def _fetch_nse(target_date: date) -> dict:
     if not rows:
         raise ValueError(f"NSE returned no data for {target_date}")
 
-    row = rows[-1]  # Last entry = target date
+    row = rows[-1]
     return {
         "open":   round(float(row.get("EOD_OPEN_INDEX_VAL",  row.get("EOD_CLOSE_INDEX_VAL", 0))), 2),
         "high":   round(float(row.get("EOD_HIGH_INDEX_VAL",  row.get("EOD_CLOSE_INDEX_VAL", 0))), 2),
@@ -146,18 +123,12 @@ def _fetch_nse(target_date: date) -> dict:
     }
 
 # ---------------------------------------------------------------------------
-# Source 2: yfinance (Yahoo Finance)
+# Source 2: yfinance
 # ---------------------------------------------------------------------------
 
 def _fetch_yfinance(target_date: date) -> dict:
-    """
-    Fetches NIFTY 50 OHLCV from Yahoo Finance via yfinance.
-    Symbol: ^NSEI
-    15-minute delay — irrelevant at 4:05 PM IST post-close.
-    """
     log.info("[yfinance] Fetching ^NSEI for %s", target_date)
-    # Fetch a 5-day window to handle timezone edge cases
-    end = target_date + timedelta(days=1)
+    end   = target_date + timedelta(days=1)
     start = target_date - timedelta(days=4)
 
     ticker = yf.Ticker("^NSEI")
@@ -166,7 +137,6 @@ def _fetch_yfinance(target_date: date) -> dict:
     if df.empty:
         raise ValueError(f"yfinance returned empty dataframe for ^NSEI on {target_date}")
 
-    # Normalise index to date only (yfinance returns timezone-aware timestamps)
     df.index = pd.to_datetime(df.index).normalize().date
 
     if target_date not in df.index:
@@ -187,11 +157,6 @@ def _fetch_yfinance(target_date: date) -> dict:
 # ---------------------------------------------------------------------------
 
 def _fetch_stooq(target_date: date) -> dict:
-    """
-    Fetches NIFTY 50 OHLCV from Stooq as last-resort fallback.
-    Symbol: ^NIF (Stooq's NIFTY 50 symbol)
-    No auth required.
-    """
     log.info("[Stooq] Fetching ^NIF for %s", target_date)
     date_str = target_date.strftime("%Y%m%d")
     url = f"https://stooq.com/q/d/l/?s=%5Enif&d1={date_str}&d2={date_str}&i=d"
@@ -203,7 +168,6 @@ def _fetch_stooq(target_date: date) -> dict:
     if len(lines) < 2:
         raise ValueError(f"Stooq returned no data for {target_date}")
 
-    # CSV: Date,Open,High,Low,Close,Volume
     header = lines[0].split(",")
     values = lines[-1].split(",")
     row = dict(zip(header, values))
@@ -225,18 +189,32 @@ def _get_prev_close(target_date: date) -> Optional[float]:
     """
     Finds the most recent snapshot before target_date and returns its close.
     Looks back up to 10 calendar days.
+
+    FIX B-06: Previously, if a snapshot existed but had close=null or close=0,
+    this function would return that falsy value and the caller would treat it
+    as a valid prev_close (or silently propagate null). Now we explicitly
+    validate that the loaded close is a positive number before returning it.
     """
     for delta in range(1, 11):
         candidate = target_date - timedelta(days=delta)
         path = os.path.join(SNAPSHOT_DIR, f"{candidate.strftime('%Y-%m-%d')}.json")
         if os.path.exists(path):
-            with open(path, "r") as f:
-                snap = json.load(f)
-            prev = snap.get("close")
-            if prev:
-                log.info("Found prev_close %.2f from %s", prev, candidate)
-                return round(float(prev), 2)
-    log.warning("No previous snapshot found within 10 days of %s", target_date)
+            try:
+                with open(path, "r") as f:
+                    snap = json.load(f)
+                prev = snap.get("close")
+                # Explicit validation: must be a real positive number
+                if prev is not None and float(prev) > 0:
+                    log.info("Found prev_close %.2f from %s", float(prev), candidate)
+                    return round(float(prev), 2)
+                else:
+                    log.warning(
+                        "Snapshot %s has invalid close=%r — skipping as prev_close candidate",
+                        candidate, prev
+                    )
+            except Exception as e:
+                log.warning("Could not read snapshot %s: %s", candidate, e)
+    log.warning("No valid previous snapshot found within 10 days of %s", target_date)
     return None
 
 # ---------------------------------------------------------------------------
@@ -244,11 +222,63 @@ def _get_prev_close(target_date: date) -> Optional[float]:
 # ---------------------------------------------------------------------------
 
 def _is_trading_day(target_date: date, holidays: set) -> bool:
-    """Returns True if target_date is a weekday and not an NSE holiday."""
-    if target_date.weekday() > 4:  # Sat=5, Sun=6
+    if target_date.weekday() > 4:
         return False
     if target_date.strftime("%Y-%m-%d") in holidays:
         return False
+    return True
+
+# ---------------------------------------------------------------------------
+# Snapshot back-filler
+# ---------------------------------------------------------------------------
+
+def _backfill_prev_close(target_date: date) -> bool:
+    """
+    If the snapshot for target_date exists but has prev_close=null,
+    resolve prev_close from prior snapshots and rewrite the file.
+
+    Returns True if a back-fill was performed, False otherwise.
+
+    This is called by build_chart_data.py after loading all snapshots,
+    so that any snapshot written without a valid prev_close (e.g. due to
+    a pipeline race condition) is corrected before analytics are computed.
+    """
+    path = os.path.join(SNAPSHOT_DIR, f"{target_date.strftime('%Y-%m-%d')}.json")
+    if not os.path.exists(path):
+        return False
+
+    with open(path, "r", encoding="utf-8") as f:
+        snap = json.load(f)
+
+    if snap.get("prev_close") is not None and float(snap.get("prev_close", 0)) > 0:
+        return False  # already correct
+
+    prev_close = _get_prev_close(target_date)
+    if prev_close is None:
+        log.warning("[backfill] Cannot resolve prev_close for %s", target_date)
+        return False
+
+    close = float(snap["close"])
+    pct_change = round((close - prev_close) / prev_close * 100, 2)
+    direction  = "gain" if close > prev_close else ("loss" if close < prev_close else "flat")
+    intraday_range_pts = round(float(snap["high"]) - float(snap["low"]), 2)
+    intraday_range_pct = round(intraday_range_pts / prev_close * 100, 2)
+
+    snap["prev_close"]         = prev_close
+    snap["pct_change"]         = pct_change
+    snap["direction"]          = direction
+    snap["intraday_range_pct"] = intraday_range_pct
+    snap["bar_base"]           = round(min(close, prev_close), 2)
+    snap["bar_top"]            = round(max(close, prev_close), 2)
+    snap["significant_move"]   = abs(pct_change) > 1.0
+
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(snap, f, indent=2, ensure_ascii=False)
+
+    log.info(
+        "[backfill] %s: prev_close set to %.2f, pct_change=%.2f%%, direction=%s",
+        target_date, prev_close, pct_change, direction
+    )
     return True
 
 # ---------------------------------------------------------------------------
@@ -259,89 +289,68 @@ def _write_snapshot(target_date: date, ohlcv: dict, prev_close: Optional[float],
                     holiday_names: dict) -> str:
     """
     Assembles and writes the full day snapshot to data/snapshots/YYYY-MM-DD.json.
-    This is the raw daily record — build_chart_data.py reads these to compose
-    the full chart-data.json payload.
 
     Note on intraday_range_pct:
       = (high − low) / prev_close × 100
-      This expresses the intraday range as a % of the prior session's close,
-      not the current open. This is intentional (Decision D-13): it makes the
-      metric comparable across days regardless of gap-open size.
-      When prev_close is None (first-ever snapshot), this field is set to 0.0
-      and a WARNING is logged. (B-06 fix)
+      Expresses intraday range as % of prior session's close (Decision D-13).
+      When prev_close is None (first-ever snapshot), defaults to 0.0 and
+      a WARNING is logged. The snapshot will be back-filled by
+      _backfill_prev_close() on the next pipeline run once a prior snapshot exists.
     """
     date_str = target_date.strftime("%Y-%m-%d")
     weekday_idx = target_date.weekday()
     close = ohlcv["close"]
 
-    # Direction
     if prev_close is None:
-        direction = "flat"
+        direction  = "flat"
         pct_change = 0.0
     elif close > prev_close:
-        direction = "gain"
+        direction  = "gain"
         pct_change = round((close - prev_close) / prev_close * 100, 2)
     elif close < prev_close:
-        direction = "loss"
+        direction  = "loss"
         pct_change = round((close - prev_close) / prev_close * 100, 2)
     else:
-        direction = "flat"
+        direction  = "flat"
         pct_change = 0.0
 
-    # Intraday range
     intraday_range_pts = round(ohlcv["high"] - ohlcv["low"], 2)
     if prev_close:
         intraday_range_pct = round(intraday_range_pts / prev_close * 100, 2)
     else:
-        # B-06 FIX: explicit warning when prev_close is missing.
-        # This only occurs for the very first snapshot ever written
-        # (no prior trading day in the archive). intraday_range_pct
-        # defaults to 0.0 and must be back-filled manually if needed.
         log.warning(
             "[B-06] prev_close is None for %s — intraday_range_pct set to 0.0. "
-            "This snapshot should be back-filled once a prior trading day exists.",
+            "Will be back-filled on next pipeline run.",
             date_str,
         )
         intraday_range_pct = 0.0
 
     snapshot = {
-        # Identity
-        "date": date_str,
-        "type": "trading",
-        "weekday": DAY_NAMES[weekday_idx],
-        "weekday_short": DAY_SHORT[weekday_idx],
-        "weekday_index": weekday_idx,
-
-        # OHLCV (schema v1.1)
-        "open":   ohlcv["open"],
-        "high":   ohlcv["high"],
-        "low":    ohlcv["low"],
-        "close":  close,
-        "prev_close": prev_close,
-        "volume": ohlcv["volume"],
-
-        # Derived
-        "pct_change":          pct_change,
-        "direction":           direction,
+        "date":            date_str,
+        "type":            "trading",
+        "weekday":         DAY_NAMES[weekday_idx],
+        "weekday_short":   DAY_SHORT[weekday_idx],
+        "weekday_index":   weekday_idx,
+        "open":            ohlcv["open"],
+        "high":            ohlcv["high"],
+        "low":             ohlcv["low"],
+        "close":           close,
+        "prev_close":      prev_close,
+        "volume":          ohlcv["volume"],
+        "pct_change":      pct_change,
+        "direction":       direction,
         "intraday_range_pts": intraday_range_pts,
         "intraday_range_pct": intraday_range_pct,
         "bar_base": round(min(close, prev_close), 2) if prev_close else close,
         "bar_top":  round(max(close, prev_close), 2) if prev_close else close,
-
-        # Technicals — populated by build_chart_data.py (needs history)
-        # Stored as null here; build_chart_data.py fills these from full snapshot history
         "sma_20":        None,
         "sma_50":        None,
         "sma_200":       None,
         "above_sma_200": None,
         "rsi_14":        None,
-
-        # Flags
         "significant_move": abs(pct_change) > 1.0,
-
-        # Source metadata
-        "_source": ohlcv["source"],
-        "_fetched_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S+05:30"),
+        "_source":       ohlcv["source"],
+        "_fetched_at":   datetime.now().strftime("%Y-%m-%dT%H:%M:%S+05:30"),
     }
 
     path = os.path.join(SNAPSHOT_DIR, f"{date_str}.json")
@@ -362,15 +371,11 @@ def fetch_day(target_date: date, force_date: Optional[str] = None,
     Main entry point. Fetches OHLCV for target_date using three-source chain.
     Returns path to written snapshot, or None if target_date is non-trading.
     """
-    # Step 0: Market-hours guard — abort cleanly if market hasn't closed yet
     _check_market_hours(force_date, skip_check)
-
-    # Step 1: Ensure holiday calendars are current
     run_daily_check()
 
     year = target_date.year
     holidays = load_trading_holidays(year)
-    # Also load next year if December (prev_close lookup might cross year boundary)
     if target_date.month == 12:
         try:
             holidays |= load_trading_holidays(year + 1)
@@ -379,22 +384,26 @@ def fetch_day(target_date: date, force_date: Optional[str] = None,
 
     holiday_names = load_holiday_names(year)
 
-    # Step 2: Check if today is a trading day
     if not _is_trading_day(target_date, holidays):
         day_type = "weekend" if target_date.weekday() > 4 else "nse_holiday"
         log.info("%s is %s — no fetch needed", target_date, day_type)
         return None
 
-    # Step 3: Check if snapshot already exists (idempotency)
     snap_path = os.path.join(SNAPSHOT_DIR, f"{target_date.strftime('%Y-%m-%d')}.json")
+
+    # FIX B-06: If snapshot exists but has prev_close=null, attempt back-fill
+    # before deciding to skip. This handles the race condition where the
+    # snapshot was written during a pipeline run that had no prior snapshot.
     if os.path.exists(snap_path):
-        log.info("Snapshot already exists for %s, skipping fetch", target_date)
+        backfilled = _backfill_prev_close(target_date)
+        if backfilled:
+            log.info("Back-filled prev_close for existing snapshot %s", target_date)
+        else:
+            log.info("Snapshot already exists for %s, skipping fetch", target_date)
         return snap_path
 
-    # Step 4: Get previous close
     prev_close = _get_prev_close(target_date)
 
-    # Step 5: Fetch OHLCV — three-source chain
     ohlcv = None
     errors = []
 
@@ -414,7 +423,6 @@ def fetch_day(target_date: date, force_date: Optional[str] = None,
         log.critical("All data sources failed for %s: %s", target_date, " | ".join(errors))
         sys.exit(1)
 
-    # Step 6: Write snapshot
     return _write_snapshot(target_date, ohlcv, prev_close, holiday_names)
 
 
@@ -437,7 +445,7 @@ if __name__ == "__main__":
 
     if args.date:
         target = datetime.strptime(args.date, "%Y-%m-%d").date()
-        force_date = args.date   # explicit --date always overrides guard
+        force_date = args.date
     else:
         target = date.today()
 
